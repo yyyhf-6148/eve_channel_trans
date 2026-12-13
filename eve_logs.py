@@ -270,26 +270,53 @@ def character_of_file(path):
     return char
 
 
+def _subdir_is_character_dir(name, files):
+    """判断子目录是否为“角色日志目录”。
+
+    开启“按角色保存日志”时，EVE 会以角色名建子目录；但用户也可能
+    自己建 old/backup 之类的归档目录。校验方法：读取目录内最新几个
+    文件头部的 Listener 字段，若与目录名一致（忽略大小写）则视为
+    角色目录；若读不到 Listener 字段，为兼容旧行为按角色目录处理。
+    """
+    newest = sorted(files, key=os.path.getmtime, reverse=True)[:3]
+    saw_listener = False
+    for p in newest:
+        char = character_of_file(p)
+        if char is None:
+            continue
+        saw_listener = True
+        if char.casefold() == name.casefold():
+            return True
+    return not saw_listener
+
+
 def list_characters(log_dir):
     """列出可选择的角色。
 
-    优先识别 Chatlogs 下的角色子目录；若无子目录（日志平铺），
-    则按文件名的角色 ID 后缀分组，读取每组最新文件头部的
-    Listener 字段得到角色名。
+    合并两种日志布局的角色来源：
+    - Chatlogs 下的角色子目录（需通过 Listener 字段校验，排除
+      old/backup 等归档目录）；
+    - 平铺日志：按文件名的角色 ID 后缀分组，读取每组最新文件头部的
+      Listener 字段得到角色名。
     """
     if not log_dir or not os.path.isdir(log_dir):
         return []
-    subdirs = [e for e in sorted(os.listdir(log_dir))
-               if os.path.isdir(os.path.join(log_dir, e))
-               and glob.glob(os.path.join(log_dir, e, "*.txt"))]
-    if subdirs:
-        return subdirs
+    chars = set()
 
+    # 子目录模式（校验 Listener，避免把 old 等归档目录当成角色）
+    for e in sorted(os.listdir(log_dir)):
+        sub = os.path.join(log_dir, e)
+        if not os.path.isdir(sub):
+            continue
+        files = glob.glob(os.path.join(sub, "*.txt"))
+        if files and _subdir_is_character_dir(e, files):
+            chars.add(e)
+
+    # 平铺模式
     groups = {}
     for p in list_local_files(log_dir):
         m = SUFFIX_RE.search(os.path.basename(p))
         groups.setdefault(m.group(1) if m else "", []).append(p)
-    chars = set()
     for key, files in groups.items():
         if not key:
             for p in files:
