@@ -600,6 +600,7 @@ class OverlayApp:
         self.send_q = queue.Queue()      # 输入框发送请求（中文→英文，带上文）
         self.send_done_q = queue.Queue() # 发送翻译结果
         self.stop_event = threading.Event()
+        self._gen = 0  # worker 代数标记：重启时递增，旧线程据此自行退出（避免 set/clear 竞态）
         self._lock = threading.Lock()    # 保护 overlays / watchers
         self.overlays = {}               # channel -> ChannelOverlay
         self.watchers = {}
@@ -735,35 +736,47 @@ class OverlayApp:
     # ---------- 后台线程 ----------
     def _start_workers(self):
         self.stop_event.clear()
+        self._gen += 1
+        gen = self._gen
         self._seq = itertools.count()
         self._pending = {}
         self._next_seq = 0
-        threading.Thread(target=self._watch_loop, daemon=True).start()
+        threading.Thread(target=self._watch_loop, args=(gen,), daemon=True).start()
         n = max(1, min(len(self.overlays) or 1, MAX_TRANSLATE_WORKERS))
         self._workers = []
         for _ in range(n):
-            t = threading.Thread(target=self._translate_loop, daemon=True)
+            t = threading.Thread(target=self._translate_loop, args=(gen,), daemon=True)
             t.start()
             self._workers.append(t)
         # 输入框发送翻译：单线程串行处理即可（频率低）
-        t = threading.Thread(target=self._send_worker_loop, daemon=True)
+        t = threading.Thread(target=self._send_worker_loop, args=(gen,), daemon=True)
         t.start()
         self._workers.append(t)
 
     def _restart_workers(self):
-        self.stop_event.set()
+        # 不再 set/clear stop_event（存在竞态：旧线程可能错过 set 窗口而存活）。
+        # _start_workers 会递增 _gen，旧线程下一轮循环发现代数不符即自行退出。
         self._pending = {}
         self._next_seq = 0
         with self._lock:
             self.watchers = {ch: None for ch in self.overlays}
+        # 迁移在途的发送请求，避免保存设置后静默丢失
+        pending_sends = []
+        while True:
+            try:
+                pending_sends.append(self.send_q.get_nowait())
+            except queue.Empty:
+                break
         self.raw_q = queue.Queue()
         self.done_q = queue.Queue()
         self.send_q = queue.Queue()
-        self.send_done_q = queue.Queue()
+        for req in pending_sends:
+            self.send_q.put(req)
+        # send_done_q 保留：已取走、正在翻译中的请求其结果仍可回投
         self._start_workers()
 
-    def _watch_loop(self):
-        while not self.stop_event.is_set():
+    def _watch_loop(self, gen):
+        while gen == self._gen and not self.stop_event.is_set():
             log_dir = get("eve.log_dir", "")
             character = get("eve.character", "")
             with self._lock:
@@ -800,8 +813,8 @@ class OverlayApp:
                 return f"[翻译失败] {e}"
         return f"[翻译失败，已重试 {attempts} 次] {last}"
 
-    def _translate_loop(self):
-        while not self.stop_event.is_set():
+    def _translate_loop(self, gen):
+        while gen == self._gen and not self.stop_event.is_set():
             try:
                 msg = self.raw_q.get(timeout=1)
             except queue.Empty:
@@ -827,8 +840,8 @@ class OverlayApp:
         """把输入框的中文翻译成英文并复制，经后台线程处理。"""
         self.send_q.put({"channel": channel, "text": text, "context": context})
 
-    def _send_worker_loop(self):
-        while not self.stop_event.is_set():
+    def _send_worker_loop(self, gen):
+        while gen == self._gen and not self.stop_event.is_set():
             try:
                 req = self.send_q.get(timeout=1)
             except queue.Empty:

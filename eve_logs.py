@@ -301,7 +301,7 @@ def list_characters(log_dir):
     """
     if not log_dir or not os.path.isdir(log_dir):
         return []
-    chars = set()
+    chars = {}  # casefold(名字) -> 首次出现的原始写法，避免大小写差异产生重复项
 
     # 子目录模式（校验 Listener，避免把 old 等归档目录当成角色）
     for e in sorted(os.listdir(log_dir)):
@@ -310,7 +310,7 @@ def list_characters(log_dir):
             continue
         files = glob.glob(os.path.join(sub, "*.txt"))
         if files and _subdir_is_character_dir(e, files):
-            chars.add(e)
+            chars.setdefault(e.casefold(), e)
 
     # 平铺模式
     groups = {}
@@ -322,13 +322,13 @@ def list_characters(log_dir):
             for p in files:
                 c = character_of_file(p)
                 if c:
-                    chars.add(c)
+                    chars.setdefault(c.casefold(), c)
             continue
         newest = max(files, key=lambda p: os.path.getmtime(p))
         c = character_of_file(newest)
         if c:
-            chars.add(c)
-    return sorted(chars)
+            chars.setdefault(c.casefold(), c)
+    return sorted(chars.values())
 
 
 def find_latest_local_file(log_dir, character):
